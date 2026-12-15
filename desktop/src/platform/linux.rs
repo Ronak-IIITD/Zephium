@@ -512,7 +512,7 @@ pub fn install_shortcuts(
     gtk_window.connect_key_press_event(move |_, event| {
         let state = event.state();
         let modifiers = observed_shortcut_modifiers(state);
-        let keyval = normalize_keyval(event.keyval());
+        let keyval = shortcut_keyval(event, state);
         // The table carries a bare key only while it means something (the
         // Work pane's Escape), so unmodified typing is otherwise untouched.
         let hit = shortcuts
@@ -672,6 +672,31 @@ mod shortcut_tests {
     }
 
     #[test]
+    fn shifted_digits_match_space_shortcuts_in_the_active_layout() {
+        use gtk::gdk::keys::Key;
+
+        for (digit, symbol) in (0x31..=0x39).zip("!@#$%^&*(".chars()) {
+            let key = Key::from_unicode(symbol);
+            assert_eq!(Some(normalize_keyval(key, Some(digit))), vk_keyval(digit));
+        }
+        // UK Shift+3 produces £. French Shift+3 already produces 3.
+        assert_eq!(normalize_keyval(Key::from_unicode('£'), Some(0x33)), 0x33);
+        assert_eq!(
+            normalize_keyval(Key::from_unicode('3'), Some('"' as u32)),
+            0x33
+        );
+    }
+
+    #[test]
+    fn shifted_digit_lookup_preserves_other_keys_and_missing_translations() {
+        let bang = gtk::gdk::keys::Key::from_unicode('!');
+        assert_eq!(normalize_keyval(bang, None), *bang);
+        assert_eq!(normalize_keyval(bang, Some('/' as u32)), *bang);
+        assert_eq!(normalize_keyval(0xfe20.into(), Some(0xff09)), 0xff09);
+        assert_eq!(normalize_keyval(0x54.into(), Some(0x74)), 0x74);
+    }
+
+    #[test]
     fn focused_shortcut_requires_exact_non_lock_modifiers() {
         let expected = shortcut_modifiers(&launcher_shortcut());
         assert_eq!(
@@ -709,8 +734,38 @@ mod shortcut_tests {
     }
 }
 
-// Shift+Tab arrives as ISO_Left_Tab; letters arrive in shifted case.
-fn normalize_keyval(key: gtk::gdk::keys::Key) -> u32 {
+// Ask the event's own layout for the key without Shift, leaving other modifiers intact.
+fn shortcut_keyval(event: &gtk::gdk::EventKey, state: gtk::gdk::ModifierType) -> u32 {
+    use gtk::gdk::{Keymap, ModifierType};
+
+    let key = event.keyval();
+    let unshifted = if !matches!(*key, 0x30..=0x39)
+        && state.contains(ModifierType::SHIFT_MASK)
+        && state.intersects(ModifierType::CONTROL_MASK | ModifierType::MOD1_MASK)
+    {
+        event
+            .window()
+            .and_then(|window| Keymap::for_display(&window.display()))
+            .and_then(|map| {
+                map.translate_keyboard_state(
+                    u32::from(event.hardware_keycode()),
+                    state - ModifierType::SHIFT_MASK,
+                    i32::from(event.group()),
+                )
+            })
+            .map(|(key, _, _, _)| key)
+    } else {
+        None
+    };
+    normalize_keyval(key, unshifted)
+}
+
+// GTK reports shifted symbols such as ! for Ctrl+Shift+1. Resolve only
+// digits from the same layout, keeping Shift in the shortcut modifiers.
+fn normalize_keyval(key: gtk::gdk::keys::Key, unshifted: Option<u32>) -> u32 {
+    if let Some(digit @ 0x30..=0x39) = unshifted {
+        return digit;
+    }
     let raw: u32 = *key;
     if raw == 0xfe20 {
         return 0xff09;
